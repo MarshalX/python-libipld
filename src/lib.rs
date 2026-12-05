@@ -9,7 +9,7 @@ mod ffi;
 mod io;
 mod multibase;
 
-pub use car::decode_car;
+pub use car::{decode_car, encode_car};
 pub use cid::{decode_cid, encode_cid};
 pub use dag_cbor::{decode_dag_cbor, decode_dag_cbor_multi, encode_dag_cbor};
 pub use multibase::{decode_multibase, encode_multibase};
@@ -24,6 +24,7 @@ fn libipld(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cid::encode_cid, m)?)?;
 
     m.add_function(wrap_pyfunction!(car::decode_car, m)?)?;
+    m.add_function(wrap_pyfunction!(car::encode_car, m)?)?;
 
     m.add_function(wrap_pyfunction!(dag_cbor::decode_dag_cbor, m)?)?;
     m.add_function(wrap_pyfunction!(dag_cbor::decode_dag_cbor_multi, m)?)?;

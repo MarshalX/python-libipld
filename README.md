@@ -48,7 +48,8 @@ print(libipld.encode_multibase('u', b'yes mani !'))
 - **`encode_multibase(code: str, data: str | bytes) -> str`** - Encode data using specified multibase encoding (e.g. `'u'` for base64url)
 
 #### 🚗 CAR (Content Addressable Archives) Operations
-- **`decode_car(data: bytes) -> tuple[dict[str, Any], dict[CID, dict[str, Any]]]`** - Decode CAR files into header metadata and a mapping of block CIDs to block data
+- **`decode_car(data: bytes, *, verify: bool = False) -> tuple[dict[str, Any], dict[CID, dict[str, Any]]]`** - Decode CAR files into header metadata and a mapping of block CIDs to block data; `verify=True` also checks that every block hashes to its CID
+- **`encode_car(roots: Sequence[CID], blocks: dict[CID, Any], *, verify: bool = False) -> bytes`** - Encode a CAR file from its roots and a mapping of block CIDs to block data
 
 ### Error handling
 

@@ -61,6 +61,19 @@ pub(crate) fn parse_cid_prefix(bytes: &[u8]) -> Option<(usize, u64)> {
     (bytes.len() >= end).then_some((end, codec))
 }
 
+/// The multihash code and digest of a CID that `parse_cid_prefix` accepts.
+pub(crate) fn multihash_of(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    if let [0x12, 0x20, digest @ ..] = bytes {
+        return Some((0x12, digest.get(..32)?));
+    }
+    let mut pos = 0;
+    read_varint(bytes, &mut pos)?; // version
+    read_varint(bytes, &mut pos)?; // codec
+    let code = read_varint(bytes, &mut pos)?;
+    let size = read_varint(bytes, &mut pos)? as usize;
+    Some((code, bytes.get(pos..pos + size)?))
+}
+
 /// Whether `bytes` is exactly one CID, as `::cid::Cid::to_bytes` writes it.
 #[inline]
 pub(crate) fn is_canonical_cid(bytes: &[u8]) -> bool {
