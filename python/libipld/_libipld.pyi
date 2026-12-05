@@ -1,4 +1,4 @@
-from typing import Any, final
+from typing import Any, Sequence, final
 
 def decode_cid(data: str | bytes | CID) -> dict[str, Any]:
     """Decode a CID from either its string representation or raw bytes.
@@ -85,11 +85,12 @@ class CID:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
-def decode_car(data: bytes) -> tuple[dict[str, Any], dict[CID, dict[str, Any]]]:
+def decode_car(data: bytes, *, verify: bool = False) -> tuple[dict[str, Any], dict[CID, dict[str, Any]]]:
     """Decode a CAR file.
 
     Args:
         data: Raw CAR file bytes
+        verify: Also check that every block hashes to its CID. Only sha2-256 CIDs can be verified.
 
     Returns:
         A tuple containing:
@@ -98,7 +99,26 @@ def decode_car(data: bytes) -> tuple[dict[str, Any], dict[CID, dict[str, Any]]]:
 
     Raises:
         ValueError: If the header or any block is malformed. This includes
-            a non-DAG-CBOR block codec and text strings that are not valid UTF-8.
+            a non-DAG-CBOR block codec, text strings that are not valid UTF-8,
+            and with verify, a block that does not hash to its CID.
+        RecursionError: If a block is nested deeper than sys.getrecursionlimit().
+    """
+
+def encode_car(roots: Sequence[CID], blocks: dict[CID, Any], *, verify: bool = False) -> bytes:
+    """Encode a CAR file, the counterpart of decode_car.
+
+    Args:
+        roots: CIDs for the header, at least one
+        blocks: dict mapping the CID of each block to its data, encoded as DAG-CBOR in the order of the dict
+        verify: Also check that every block hashes to its CID. Only sha2-256 CIDs can be verified.
+
+    Returns:
+        Raw CAR file bytes
+
+    Raises:
+        TypeError: If a root or a block key is not a CID.
+        ValueError: If a block cannot be encoded as DAG-CBOR, a CID is not of
+            the DAG-CBOR codec, or with verify, a block does not hash to its CID.
         RecursionError: If a block is nested deeper than sys.getrecursionlimit().
     """
 

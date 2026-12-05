@@ -1,5 +1,21 @@
 # Change Log
 
+## Version 4.1.0
+
+**05.12.2026**
+
+**🚗 CAR encoding and block verification**
+
+❗ Behavior change: `decode_car` reads the header and every block by its length prefix, and raises `ValueError` on a CAR whose lengths don't match its contents or that ends mid-section.
+
+* Add `encode_car`, the counterpart of `decode_car` by [@MarshalX](https://github.com/MarshalX)
+* Add `verify=True` to `decode_car` and `encode_car` to check that every block hashes to its CID by [@MarshalX](https://github.com/MarshalX)
+
+```python
+header, blocks = libipld.decode_car(data, verify=True)
+data = libipld.encode_car(header['roots'], blocks)
+```
+
 ## Version 4.0.0
 
 **21.11.2026**

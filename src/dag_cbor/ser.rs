@@ -338,20 +338,41 @@ fn encode_subclass<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, enc: &mut Enco
     }
 }
 
+/// DAG-CBOR encoder reused across values, such as the blocks of a CAR.
+pub(crate) struct ValueEncoder(Encoder);
+
+impl ValueEncoder {
+    pub(crate) fn new(py: Python<'_>) -> Self {
+        ValueEncoder(Encoder {
+            w: VecWriter::new(),
+            entries: MapEntries::new(),
+            depth: 0,
+            max_depth: current_recursion_limit(),
+            cid_type: Cid::type_object_raw(py),
+        })
+    }
+
+    /// Encode `obj`, replacing what the previous call returned.
+    pub(crate) fn encode<'py>(
+        &mut self,
+        py: Python<'py>,
+        obj: &Bound<'py, PyAny>,
+    ) -> Result<&[u8]> {
+        self.0.w.clear();
+        self.0.depth = 0;
+        encode_value(py, obj, &mut self.0)?;
+        Ok(self.0.w.as_slice())
+    }
+}
+
 #[pyfunction]
 pub fn encode_dag_cbor<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let mut enc = Encoder {
-        w: VecWriter::new(),
-        entries: MapEntries::new(),
-        depth: 0,
-        max_depth: current_recursion_limit(),
-        cid_type: Cid::type_object_raw(py),
-    };
-    if let Err(e) = encode_value(py, data, &mut enc) {
-        return Err(pending_or_value_error(py, "Failed to encode DAG-CBOR", e));
+    let mut enc = ValueEncoder::new(py);
+    match enc.encode(py, data) {
+        Ok(bytes) => Ok(PyBytes::new(py, bytes)),
+        Err(e) => Err(pending_or_value_error(py, "Failed to encode DAG-CBOR", e)),
     }
-    Ok(PyBytes::new(py, enc.w.as_slice()))
 }

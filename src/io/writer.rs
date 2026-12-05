@@ -25,6 +25,11 @@ impl VecWriter {
     }
 
     #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.0
     }
