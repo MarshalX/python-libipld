@@ -1,44 +1,24 @@
 use std::cell::Cell;
 
 use anyhow::{anyhow, Result};
-use cbor4ii::core::{
-    enc::{self, Encode},
-    types,
-};
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::{ffi, prelude::*, types::*, Borrowed, PyTypeInfo};
 
 use crate::cid::Cid;
+use crate::dag_cbor::sort_key::SortKey;
+use crate::dag_cbor::writer::CborWriter;
 use crate::error::{pending_or_value_error, recursion_error};
 use crate::ffi::recursion::current_recursion_limit;
-use crate::io::VecWriter;
-
-struct PrefixedCidBytes<'a>(&'a [u8]);
-
-impl<'a> Encode for PrefixedCidBytes<'a> {
-    fn encode<W: enc::Write>(&self, w: &mut W) -> Result<(), enc::Error<W::Error>> {
-        // length prefix for bytes: 1 (leading 0) + payload
-        types::Bytes::bounded(1 + self.0.len(), w)?;
-        w.push(&[0x00])?;
-        w.push(self.0)?;
-        Ok(())
-    }
-}
+use crate::ffi::string::utf8_bytes;
+use crate::io::OutputBuffer;
 
 #[derive(Clone, Copy)]
 struct MapEntry {
-    key: *const u8,
-    key_len: usize,
+    // Not really `'static`: borrowed from the dict's key while its map is encoded.
+    key: SortKey<'static>,
     value: *mut ffi::PyObject,
     #[cfg(Py_GIL_DISABLED)]
     key_obj: *mut ffi::PyObject,
-}
-
-impl MapEntry {
-    #[inline]
-    fn key(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.key, self.key_len) }
-    }
 }
 
 const MAX_POOLED_ENTRIES: usize = 1 << 14;
@@ -68,7 +48,7 @@ impl Drop for MapEntries {
 }
 
 struct Encoder {
-    w: VecWriter,
+    w: CborWriter,
     entries: MapEntries,
     depth: usize,
     max_depth: usize,
@@ -106,17 +86,14 @@ fn list_item<'py>(l: &Bound<'py, PyList>, i: usize) -> Result<Bound<'py, PyAny>>
 }
 
 #[inline]
-fn encode_int<W: enc::Write>(obj: &Bound<'_, PyAny>, w: &mut W) -> Result<()>
-where
-    W::Error: Send + Sync,
-{
+fn encode_int(obj: &Bound<'_, PyAny>, w: &mut CborWriter) -> Result<()> {
     #[cfg(all(CPython, Py_3_12))]
     {
         if let Some((abs_val, neg)) = unsafe { crate::ffi::int::pylong_parts(obj.as_ptr()) } {
             if neg {
-                types::Negative(abs_val - 1).encode(w)?;
+                w.negative(abs_val - 1);
             } else {
-                abs_val.encode(w)?;
+                w.unsigned(abs_val);
             }
             return Ok(());
         }
@@ -127,12 +104,12 @@ where
         if -(i + 1) > u64::MAX as i128 {
             return Err(anyhow!("Number out of range"));
         }
-        types::Negative(-(i + 1) as u64).encode(w)?;
+        w.negative(-(i + 1) as u64);
     } else {
         if i > u64::MAX as i128 {
             return Err(anyhow!("Number out of range"));
         }
-        (i as u64).encode(w)?;
+        w.unsigned(i as u64);
     }
     Ok(())
 }
@@ -147,19 +124,14 @@ fn collect_map_entries(py: Python<'_>, map: &Bound<'_, PyDict>, enc: &mut Encode
                 if ffi::PyUnicode_Check(key) == 0 {
                     return Err(anyhow!("Map keys must be strings"));
                 }
-                let mut len: ffi::Py_ssize_t = 0;
-                let utf8 = ffi::PyUnicode_AsUTF8AndSize(key, &mut len);
-                if utf8.is_null() {
-                    return Err(anyhow!(PyErr::fetch(py)));
-                }
+                let sort_key = SortKey::new(utf8_bytes(py, key)?);
                 #[cfg(Py_GIL_DISABLED)]
                 {
                     ffi::Py_INCREF(key);
                     ffi::Py_INCREF(value);
                 }
                 enc.entries.0.push(MapEntry {
-                    key: utf8.cast(),
-                    key_len: len as usize,
+                    key: sort_key,
                     value,
                     #[cfg(Py_GIL_DISABLED)]
                     key_obj: key,
@@ -181,21 +153,14 @@ fn encode_map_entries<'py>(
     let entries = &mut enc.entries.0[base..];
     if entries.len() >= 2 {
         // Keys are unique, so stability buys nothing.
-        entries.sort_unstable_by(|a, b| {
-            if a.key_len != b.key_len {
-                a.key_len.cmp(&b.key_len)
-            } else {
-                a.key().cmp(b.key())
-            }
-        });
+        entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     }
 
     let len = entries.len();
-    types::Map::bounded(len, &mut enc.w)?;
+    enc.w.map_header(len);
     for i in base..base + len {
         let entry = enc.entries.0[i];
-        // CPython hands out the UTF-8 buffer of a valid `str`.
-        unsafe { std::str::from_utf8_unchecked(entry.key()) }.encode(&mut enc.w)?;
+        enc.w.text(entry.key.bytes());
         let value = unsafe { Borrowed::from_ptr(py, entry.value) };
         encode_value(py, &value, enc)?;
     }
@@ -227,8 +192,7 @@ fn encode_value<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, enc: &mut Encoder
     let tp = unsafe { ffi::Py_TYPE(obj.as_ptr()) };
     unsafe {
         if tp == &raw mut ffi::PyUnicode_Type {
-            let s = obj.cast_unchecked::<PyString>();
-            s.to_str()?.encode(&mut enc.w)?;
+            enc.w.text(utf8_bytes(py, obj.as_ptr())?);
             return Ok(());
         }
         if tp == &raw mut ffi::PyDict_Type {
@@ -240,18 +204,6 @@ fn encode_value<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, enc: &mut Encoder
         if tp == &raw mut ffi::PyLong_Type {
             return encode_int(obj, &mut enc.w);
         }
-        if tp == &raw mut ffi::PyBytes_Type {
-            types::Bytes(obj.cast_unchecked::<PyBytes>().as_bytes()).encode(&mut enc.w)?;
-            return Ok(());
-        }
-        if tp == &raw mut ffi::PyBool_Type {
-            (obj.as_ptr() == ffi::Py_True()).encode(&mut enc.w)?;
-            return Ok(());
-        }
-        if obj.as_ptr() == ffi::Py_None() {
-            types::Null.encode(&mut enc.w)?;
-            return Ok(());
-        }
         if tp == &raw mut ffi::PyFloat_Type {
             return encode_float(obj.cast_unchecked::<PyFloat>(), &mut enc.w);
         }
@@ -260,7 +212,19 @@ fn encode_value<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, enc: &mut Encoder
             if cid.is_empty() {
                 return Err(anyhow!("Uninitialized CID"));
             }
-            types::Tag(42, PrefixedCidBytes(cid)).encode(&mut enc.w)?;
+            enc.w.link(cid);
+            return Ok(());
+        }
+        if tp == &raw mut ffi::PyBytes_Type {
+            enc.w.bytes(obj.cast_unchecked::<PyBytes>().as_bytes());
+            return Ok(());
+        }
+        if tp == &raw mut ffi::PyBool_Type {
+            enc.w.bool(obj.as_ptr() == ffi::Py_True());
+            return Ok(());
+        }
+        if obj.as_ptr() == ffi::Py_None() {
+            enc.w.null();
             return Ok(());
         }
     }
@@ -272,7 +236,7 @@ fn encode_value<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, enc: &mut Encoder
 fn encode_list<'py>(py: Python<'py>, l: &Bound<'py, PyList>, enc: &mut Encoder) -> Result<()> {
     enc.enter(py)?;
     let len = l.len();
-    types::Array::bounded(len, &mut enc.w)?;
+    enc.w.array_header(len);
     for i in 0..len {
         #[cfg(not(Py_GIL_DISABLED))]
         let item = unsafe { list_item(l, i) };
@@ -287,7 +251,7 @@ fn encode_list<'py>(py: Python<'py>, l: &Bound<'py, PyList>, enc: &mut Encoder) 
 #[inline(never)]
 fn encode_tuple<'py>(py: Python<'py>, t: &Bound<'py, PyTuple>, enc: &mut Encoder) -> Result<()> {
     enc.enter(py)?;
-    types::Array::bounded(t.len(), &mut enc.w)?;
+    enc.w.array_header(t.len());
     for item in t.iter_borrowed() {
         encode_value(py, &item, enc)?;
     }
@@ -296,17 +260,14 @@ fn encode_tuple<'py>(py: Python<'py>, t: &Bound<'py, PyTuple>, enc: &mut Encoder
 }
 
 #[inline]
-fn encode_float<W: enc::Write>(f: &Bound<'_, PyFloat>, w: &mut W) -> Result<()>
-where
-    W::Error: Send + Sync,
-{
+fn encode_float(f: &Bound<'_, PyFloat>, w: &mut CborWriter) -> Result<()> {
     let v = f.value();
     if !v.is_finite() {
         return Err(anyhow!("Number out of range"));
     }
     // DAG-CBOR forbids -0.0; it equals 0.0, so encode it as 0.0.
     let v = if v == 0.0 { 0.0 } else { v };
-    v.encode(w)?;
+    w.float(v);
     Ok(())
 }
 
@@ -315,7 +276,7 @@ where
 #[inline(never)]
 fn encode_subclass<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, enc: &mut Encoder) -> Result<()> {
     if obj.is_instance_of::<PyBool>() {
-        (obj.as_ptr() == unsafe { ffi::Py_True() }).encode(&mut enc.w)?;
+        enc.w.bool(obj.as_ptr() == unsafe { ffi::Py_True() });
         Ok(())
     } else if obj.is_instance_of::<PyInt>() {
         encode_int(obj, &mut enc.w)
@@ -324,10 +285,10 @@ fn encode_subclass<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>, enc: &mut Enco
     } else if let Ok(map) = obj.cast::<PyDict>() {
         encode_map(py, map, enc)
     } else if let Ok(s) = obj.cast::<PyString>() {
-        s.to_str()?.encode(&mut enc.w)?;
+        enc.w.text(s.to_str()?.as_bytes());
         Ok(())
     } else if let Ok(b) = obj.cast::<PyBytes>() {
-        types::Bytes(b.as_bytes()).encode(&mut enc.w)?;
+        enc.w.bytes(b.as_bytes());
         Ok(())
     } else if let Ok(f) = obj.cast::<PyFloat>() {
         encode_float(f, &mut enc.w)
@@ -344,7 +305,9 @@ pub(crate) struct ValueEncoder(Encoder);
 impl ValueEncoder {
     pub(crate) fn new(py: Python<'_>) -> Self {
         ValueEncoder(Encoder {
-            w: VecWriter::new(),
+            w: CborWriter {
+                out: OutputBuffer::new(py),
+            },
             entries: MapEntries::new(),
             depth: 0,
             max_depth: current_recursion_limit(),
@@ -352,16 +315,25 @@ impl ValueEncoder {
         })
     }
 
-    /// Encode `obj`, replacing what the previous call returned.
+    pub(crate) fn output(&mut self) -> &mut OutputBuffer {
+        &mut self.0.w.out
+    }
+
+    /// Append the encoding of `obj` to the output and return it.
+    #[inline]
     pub(crate) fn encode<'py>(
         &mut self,
         py: Python<'py>,
         obj: &Bound<'py, PyAny>,
     ) -> Result<&[u8]> {
-        self.0.w.clear();
-        self.0.depth = 0;
+        let start = self.output().len();
         encode_value(py, obj, &mut self.0)?;
-        Ok(self.0.w.as_slice())
+        Ok(&self.output().as_slice()[start..])
+    }
+
+    #[inline]
+    pub(crate) fn finish(self, py: Python<'_>) -> PyResult<Bound<'_, PyBytes>> {
+        self.0.w.out.finish(py)
     }
 }
 
@@ -372,7 +344,7 @@ pub fn encode_dag_cbor<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     let mut enc = ValueEncoder::new(py);
     match enc.encode(py, data) {
-        Ok(bytes) => Ok(PyBytes::new(py, bytes)),
+        Ok(_) => enc.finish(py),
         Err(e) => Err(pending_or_value_error(py, "Failed to encode DAG-CBOR", e)),
     }
 }

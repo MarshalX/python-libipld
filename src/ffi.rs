@@ -7,8 +7,10 @@
 
 pub(crate) mod dict;
 pub(crate) mod int;
-pub(crate) mod key_cache;
+pub(crate) mod lazy_str;
+pub(crate) mod object;
 pub(crate) mod recursion;
+pub(crate) mod str_cache;
 pub(crate) mod string;
 
 // Private CPython symbols only resolve on a real CPython build.

@@ -110,3 +110,17 @@ def test_encode_car_raises_recursion_error() -> None:
 
     with pytest.raises(RecursionError):
         libipld.encode_car([cid], {cid: block})
+
+
+@pytest.mark.parametrize('size', [0, 80, 90, 100, 16300, 16340, 16400, 3 << 20])
+def test_encode_car_section_sizes(size) -> None:
+    blocks = {}
+    for i in range(3):
+        block = {'data': bytes([i]) * size}
+        blocks[_cid(block)] = block
+    root = next(iter(blocks))
+
+    header, decoded = libipld.decode_car(libipld.encode_car([root], blocks, verify=True), verify=True)
+
+    assert header['roots'] == [root]
+    assert decoded == blocks

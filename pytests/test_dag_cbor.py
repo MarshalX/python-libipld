@@ -384,3 +384,75 @@ def test_dag_cbor_decode_error_mid_array() -> None:
     # 83010263616263 - [1, 2, "abc"] truncated after the second element's header
     with pytest.raises(ValueError):
         libipld.decode_dag_cbor(bytes.fromhex('8301026361'))
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        'é',
+        'café' * 10,
+        'ÿ' * 512,
+        'Ā',
+        'Привет, world! ' * 5,
+        '日本語のテキスト',
+        '\uffff',
+        '\U00010000',
+        'plain ascii prefix 🎉 and suffix',
+        '🎉' * 128,
+        '🎉' * 129,
+        'a' * 511 + 'é',
+    ],
+)
+def test_dag_cbor_non_ascii_strings(text) -> None:
+    decoded = libipld.decode_dag_cbor(libipld.encode_dag_cbor({text: [text, text, text]}))
+
+    assert decoded == {text: [text, text, text]}
+    # A string in non-canonical storage compares and hashes differently.
+    assert hash(decoded[text][0]) == hash(text)
+    assert decoded[text][0].encode() == text.encode()
+
+
+@pytest.mark.parametrize(
+    'raw',
+    [
+        '80',
+        'bf',
+        'c080',
+        'c1bf',
+        'c3',
+        'c328',
+        'e08080',
+        'e282',
+        'e28228',
+        'eda080',
+        'edbfbf',
+        'f08080af',
+        'f09f8e',
+        'f4908080',
+        'f5808080',
+        'ff',
+    ],
+)
+@pytest.mark.parametrize('prefix', [b'', b'a' * 9])
+def test_dag_cbor_decode_malformed_utf8(raw, prefix) -> None:
+    payload = prefix + bytes.fromhex(raw)
+    with pytest.raises(ValueError, match='UnicodeDecodeError'):
+        libipld.decode_dag_cbor(bytes([0x60 + len(payload)]) + payload)
+
+
+def test_dag_cbor_decode_repeated_values_are_equal() -> None:
+    # Values that share a length, a head and a tail, cached or not.
+    values = [f'{"x" * 8}{i:04d}{"y" * 8}' for i in range(3000)] * 3
+    assert libipld.decode_dag_cbor(libipld.encode_dag_cbor(values)) == values
+
+
+@pytest.mark.parametrize('size', [1 << 20, (1 << 20) - 5, (1 << 20) + 1, 5 << 20])
+def test_dag_cbor_encode_large_output(size) -> None:
+    chunk = bytes(range(256)) * 4
+    data = [chunk] * (size // len(chunk)) + [b'\x01' * (size % len(chunk)), 'end']
+    encoded = libipld.encode_dag_cbor(data)
+
+    assert libipld.decode_dag_cbor(encoded) == data
+    assert libipld.encode_dag_cbor(b'\x02' * size)[5:] == b'\x02' * size
+    with pytest.raises(ValueError, match='Unknown tag'):
+        libipld.encode_dag_cbor([*data, object()])
