@@ -18,6 +18,7 @@ pub use multibase::{decode_multibase, encode_multibase};
 #[pyo3(name = "_libipld")]
 fn libipld(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<cid::Cid>()?;
+    ffi::object::install_dealloc::<cid::Cid>(m.py())?;
     m.add_class::<cid::Multihash>()?;
 
     m.add_function(wrap_pyfunction!(cid::decode_cid, m)?)?;

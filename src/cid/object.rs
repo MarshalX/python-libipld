@@ -1,25 +1,25 @@
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::*;
+use pyo3::Borrowed;
 
 use ::cid::multibase::Base;
 
+use crate::cid::bytes::CidBytes;
 use crate::cid::{cid_error, is_canonical_cid};
 use crate::convert::with_bytes;
 use crate::error::value_error;
+use crate::ffi::lazy_str::LazyPyStr;
+use crate::ffi::object::new_instance;
 use crate::ffi::string::from_bytes;
 
-// version + codec (10) + multihash code (10) + size + 64-byte digest
-pub(crate) const MAX_CID_LEN: usize = 86;
 const MAX_DIGEST_LEN: usize = 64;
 
 #[pyclass(module = "libipld", name = "CID", frozen)]
 pub struct Cid {
-    len: u8,
-    buf: [u8; MAX_CID_LEN],
-    string: PyOnceLock<Py<PyString>>,
+    bytes: CidBytes,
+    string: LazyPyStr,
 }
 
 #[pyclass(module = "libipld", name = "Multihash", frozen, eq, hash)]
@@ -77,26 +77,21 @@ fn invalid_cid(detail: &str) -> PyErr {
 
 impl Cid {
     /// `bytes` must pass `is_canonical_cid`.
-    // Never inlined: the buffer would grow every recursive decoder frame.
+    // Kept out of the recursive decoder, whose stack frame it would enlarge.
     #[inline(never)]
     pub(crate) fn from_valid<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Bound<'py, Cid>> {
-        Bound::new(py, Cid::new_unchecked(bytes, PyOnceLock::new()))
-    }
-
-    fn new_unchecked(bytes: &[u8], string: PyOnceLock<Py<PyString>>) -> Self {
-        let mut buf = [0u8; MAX_CID_LEN];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        Cid {
-            len: bytes.len() as u8,
-            buf,
-            string,
-        }
+        let cid = Cid {
+            bytes: CidBytes::new(bytes),
+            string: LazyPyStr::default(),
+        };
+        // The module does not import unless `install_dealloc` succeeds.
+        unsafe { new_instance(py, cid) }
     }
 
     /// Empty only for an instance made by `object.__new__` on PyPy.
     #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len as usize]
+        self.bytes.as_slice()
     }
 
     fn valid_bytes(&self) -> PyResult<&[u8]> {
@@ -106,18 +101,23 @@ impl Cid {
         }
     }
 
-    fn parse(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn parse(data: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(s) = data.cast::<PyString>() {
             let text = s.to_str()?;
             let cid = decode_str(text).ok_or_else(|| invalid_cid("Invalid CID"))?;
             if !is_canonical_cid(&cid) {
                 return Err(invalid_cid(cid_error(&cid)));
             }
-            let string = PyOnceLock::new();
-            if s.is_exact_instance_of::<PyString>() && text.as_bytes() == string_form(&cid) {
-                let _ = string.set(py, s.clone().unbind());
-            }
-            return Ok(Cid::new_unchecked(&cid, string));
+            let is_canonical_str =
+                s.is_exact_instance_of::<PyString>() && text.as_bytes() == string_form(&cid);
+            return Ok(Cid {
+                bytes: CidBytes::new(&cid),
+                string: if is_canonical_str {
+                    LazyPyStr::from_str(s.clone())
+                } else {
+                    LazyPyStr::default()
+                },
+            });
         }
         if !(data.is_instance_of::<PyBytes>() || data.is_instance_of::<PyByteArray>()) {
             return Err(PyTypeError::new_err(format!(
@@ -129,18 +129,20 @@ impl Cid {
             if !is_canonical_cid(b) {
                 return Err(invalid_cid(cid_error(b)));
             }
-            Ok(Cid::new_unchecked(b, PyOnceLock::new()))
+            Ok(Cid {
+                bytes: CidBytes::new(b),
+                string: LazyPyStr::default(),
+            })
         })
     }
 
-    pub(crate) fn string<'py>(&self, py: Python<'py>) -> PyResult<&Bound<'py, PyString>> {
+    pub(crate) fn string<'a, 'py>(
+        &'a self,
+        py: Python<'py>,
+    ) -> PyResult<Borrowed<'a, 'py, PyString>> {
         let bytes = self.valid_bytes()?;
-        Ok(self
-            .string
-            .get_or_try_init(py, || {
-                from_bytes(py, &string_form(bytes)).map(Bound::unbind)
-            })?
-            .bind(py))
+        self.string
+            .get_or_try_init(py, || from_bytes(py, &string_form(bytes)))
     }
 
     // version, codec, multihash code, digest size
@@ -205,7 +207,7 @@ impl Cid {
         if let Ok(cid) = data.cast::<Cid>() {
             return Ok(cid.clone().unbind());
         }
-        Py::new(py, Self::parse(py, data)?)
+        Py::new(py, Self::parse(data)?)
     }
 
     #[classmethod]
@@ -241,11 +243,11 @@ impl Cid {
     }
 
     fn encode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        self.string(py).cloned()
+        self.string(py).map(|s| s.to_owned())
     }
 
     fn __str__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        self.string(py).cloned()
+        self.string(py).map(|s| s.to_owned())
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {

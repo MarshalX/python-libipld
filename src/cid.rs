@@ -1,5 +1,6 @@
 //! CID (Content IDentifier) codec, the `CID` type, and the shared CID helpers.
 
+mod bytes;
 pub(crate) mod de;
 pub(crate) mod object;
 pub(crate) mod ser;
@@ -13,6 +14,15 @@ use pyo3::types::*;
 
 use crate::convert::with_bytes;
 use crate::error::value_error;
+
+/// CIDv1 with a single-byte codec and hash code and a 32-byte digest, which is
+/// what nearly every CID in practice looks like.
+pub(crate) const SHA256_CID_LEN: usize = 36;
+
+#[inline]
+pub(crate) fn starts_with_sha256_cid(bytes: &[u8]) -> bool {
+    bytes.len() >= SHA256_CID_LEN && matches!(bytes, [1, ..=0x7f, ..=0x7f, 32, ..])
+}
 
 // Minimal-encoding unsigned varint, as `unsigned_varint::decode::u64`:
 // ≤10 bytes, last byte of a multi-byte varint must be non-zero.
@@ -39,6 +49,12 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
 /// construction and its 64-byte digest copy.
 #[inline]
 pub(crate) fn parse_cid_prefix(bytes: &[u8]) -> Option<(usize, u64)> {
+    // The general path below gives the same answer, varint by varint.
+    if let [1, codec @ ..=0x7f, ..=0x7f, size @ ..=64, ..] = *bytes {
+        let end = 4 + size as usize;
+        return (bytes.len() >= end).then_some((end, codec as u64));
+    }
+
     let mut pos = 0;
     let version = read_varint(bytes, &mut pos)?;
     let codec = read_varint(bytes, &mut pos)?;

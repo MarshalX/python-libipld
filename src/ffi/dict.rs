@@ -22,8 +22,8 @@ pub(crate) unsafe fn new_presized(len: usize) -> *mut ffi::PyObject {
     }
 }
 
-// Insert a `str` key whose hash is already cached inside it, so
-// `PyDict_SetItem` never rehashes. Steals the caller's reference to `value`.
+// `PyDict_SetItem` reads the hash that cached `str` keys store inside them.
+// Steals the caller's reference to `value`.
 #[inline]
 pub(crate) unsafe fn set_item(
     py: Python<'_>,

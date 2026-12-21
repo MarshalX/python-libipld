@@ -39,15 +39,16 @@ where
     }
 }
 
+/// The varint and its length.
 #[inline]
-pub(crate) fn write_u64(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
+pub(crate) fn encode_u64(mut value: u64) -> ([u8; 10], usize) {
+    let mut varint = [0; 10];
+    let mut len = 0;
+    while value >= 0x80 {
+        varint[len] = value as u8 | 0x80;
         value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
+        len += 1;
     }
+    varint[len] = value as u8;
+    (varint, len + 1)
 }

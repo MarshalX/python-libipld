@@ -5,59 +5,61 @@ use cbor4ii::core::{
 };
 use pyo3::{ffi, prelude::*, types::*, BoundObject};
 
-use crate::cid::{is_canonical_cid, parse_cid_prefix, Cid};
+use crate::cid::{cid_error, is_canonical_cid, starts_with_sha256_cid, Cid, SHA256_CID_LEN};
+use crate::dag_cbor::sort_key::SortKey;
+use crate::dag_cbor::{CID_TAG, SHA256_LINK_HEAD};
 use crate::error::{pending_or_value_error, recursion_error, value_error};
 use crate::ffi::dict::{new_presized, set_item};
-use crate::ffi::key_cache::intern;
 use crate::ffi::recursion::current_recursion_limit;
-use crate::ffi::string::from_bytes;
+use crate::ffi::str_cache::{cached_key, cached_value};
 use crate::io::{peek_one, SliceReader};
 
-fn map_key_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    /* The keys in every map must be sorted length-first by the byte representation of the string keys, where:
-    - If two keys have different lengths, the shorter one sorts earlier;
-    - If two keys have the same length, the one with the lower value in (byte-wise) lexical order sorts earlier.
-     */
-    if a.len() != b.len() {
-        a.len().cmp(&b.len())
-    } else {
-        a.cmp(b)
-    }
-}
-
-// Argument of the already-peeked header byte: low bits 0..=0x17 are the value
-// itself; 0x18..=0x1b mean 1/2/4/8 following big-endian bytes. Consumes the
-// header. Rejects indefinite-length and reserved arguments (0x1c..=0x1f),
-// which DAG-CBOR forbids.
+/// Consumes the header whose first byte, `byte`, was already peeked, and returns
+/// its argument. DAG-CBOR forbids the indefinite-length and reserved ones.
 #[inline]
 fn decode_arg<'de, R: dec::Read<'de>>(r: &mut R, byte: u8) -> Result<u64>
 where
     R::Error: Send + Sync,
 {
-    r.advance(1);
     let low = byte & 0x1f;
     if low <= 0x17 {
+        r.advance(1);
         return Ok(low as u64);
     }
-    macro_rules! read_be {
-        ($t:ty) => {{
-            const N: usize = std::mem::size_of::<$t>();
-            let buf = r.fill(N)?;
-            let Some(bytes) = buf.as_ref().first_chunk::<N>() else {
-                return Err(anyhow!("end of data"));
-            };
-            let v = <$t>::from_be_bytes(*bytes) as u64;
-            r.advance(N);
-            v
-        }};
-    }
+    decode_long_arg(r, low)
+}
+
+#[inline(never)]
+fn decode_long_arg<'de, R: dec::Read<'de>>(r: &mut R, low: u8) -> Result<u64>
+where
+    R::Error: Send + Sync,
+{
+    r.advance(1);
     Ok(match low {
-        0x18 => read_be!(u8),
-        0x19 => read_be!(u16),
-        0x1a => read_be!(u32),
-        0x1b => read_be!(u64),
+        0x18 => u8::from_be_bytes(read_array(r)?) as u64,
+        0x19 => u16::from_be_bytes(read_array(r)?) as u64,
+        0x1a => u32::from_be_bytes(read_array(r)?) as u64,
+        0x1b => u64::from_be_bytes(read_array(r)?),
         _ => return Err(anyhow!("Indefinite or reserved header argument")),
     })
+}
+
+#[inline]
+fn read_array<'de, R: dec::Read<'de>, const N: usize>(r: &mut R) -> Result<[u8; N]>
+where
+    R::Error: Send + Sync,
+{
+    let Some(&bytes) = r.fill(N)?.as_ref().first_chunk::<N>() else {
+        return Err(end_of_data());
+    };
+    r.advance(N);
+    Ok(bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn end_of_data() -> anyhow::Error {
+    anyhow!("end of data")
 }
 
 #[inline]
@@ -101,6 +103,107 @@ where
     }
 }
 
+/// The CID of the link at the reader's position, if it has the usual shape.
+/// Checking that shape at once is much cheaper than field by field.
+#[inline]
+fn read_sha256_link<'de, R: dec::Read<'de>>(r: &mut R) -> Result<Option<&'de [u8]>>
+where
+    R::Error: Send + Sync,
+{
+    const LINK_LEN: usize = SHA256_LINK_HEAD.len() + SHA256_CID_LEN;
+    let dec::Reference::Long(link) = r.fill(LINK_LEN)? else {
+        return Ok(None);
+    };
+    let cid = link
+        .strip_prefix(&SHA256_LINK_HEAD)
+        .filter(|cid| starts_with_sha256_cid(cid));
+    if cid.is_some() {
+        r.advance(LINK_LEN);
+    }
+    Ok(cid)
+}
+
+#[inline]
+fn decode_link<'de, R: dec::Read<'de>, const CANONICAL: bool>(
+    py: Python,
+    r: &mut R,
+    byte: u8,
+) -> Result<Py<PyAny>>
+where
+    R::Error: Send + Sync,
+{
+    if let Some(cid) = read_sha256_link(r)? {
+        return Ok(Cid::from_valid(py, cid)?.into_any().unbind());
+    }
+
+    let value = decode_arg(r, byte)?;
+    if value != CID_TAG {
+        return Err(anyhow!("Non-42 tags are not supported"));
+    }
+    if CANONICAL && byte != 0xd8 {
+        return Err(anyhow!("Non-minimal header argument"));
+    }
+
+    let content_byte = peek_one(r)?;
+    if dec::if_major(content_byte) != major::BYTES {
+        return Err(anyhow!("Invalid CID"));
+    }
+    let cid = decode_seg::<_, CANONICAL>(r, content_byte)?;
+
+    // we expect CIDs to have a leading zero byte
+    if cid.len() <= 1 || cid[0] != 0 {
+        return Err(anyhow!("Invalid CID"));
+    }
+
+    let cid_without_prefix = &cid[1..];
+    if !is_canonical_cid(cid_without_prefix) {
+        return Err(anyhow!(cid_error(cid_without_prefix)));
+    }
+
+    Ok(Cid::from_valid(py, cid_without_prefix)?.into_any().unbind())
+}
+
+#[inline]
+fn decode_f32<'de, R: dec::Read<'de>, const CANONICAL: bool>(
+    py: Python,
+    r: &mut R,
+) -> Result<Py<PyAny>>
+where
+    R::Error: Send + Sync,
+{
+    r.advance(1);
+    let value = f32::from_be_bytes(read_array(r)?);
+    if !value.is_finite() {
+        return Err(anyhow!("Number out of range for f32 (NaNs are forbidden)"));
+    }
+    if value == 0.0 && value.is_sign_negative() {
+        return Err(anyhow!("Negative zero is forbidden for f32"));
+    }
+    if CANONICAL {
+        return Err(anyhow!("Floats must be 64-bit"));
+    }
+    Ok(value.into_pyobject(py)?.into())
+}
+
+// Forced, because number-heavy payloads are measurably slower without it.
+#[inline(always)]
+fn decode_f64<'de, R: dec::Read<'de>>(py: Python, r: &mut R) -> Result<Py<PyAny>>
+where
+    R::Error: Send + Sync,
+{
+    r.advance(1);
+    let value = f64::from_be_bytes(read_array(r)?);
+    if !value.is_finite() {
+        return Err(anyhow!("Number out of range for f64 (NaNs are forbidden)"));
+    }
+    if value == 0.0 && value.is_sign_negative() {
+        return Err(anyhow!("Negative zero is forbidden for f64"));
+    }
+    Ok(value.into_pyobject(py)?.into())
+}
+
+// Forced, so that recursion costs one frame per level. Forcing helpers as well can
+// make that frame overflow the stack in debug builds.
 #[inline(always)]
 fn decode_value<'de, R: dec::Read<'de>, const CANONICAL: bool>(
     py: Python,
@@ -129,43 +232,8 @@ where
         major::BYTES => PyBytes::new(py, decode_seg::<_, CANONICAL>(r, byte)?)
             .into_pyobject(py)?
             .into(),
-        major::STRING => {
-            // ASCII fast path inside the helper; non-ASCII falls through to
-            // `PyUnicode_DecodeUTF8`, which is where the spec validation lives.
-            from_bytes(py, decode_seg::<_, CANONICAL>(r, byte)?)?.into()
-        }
-        major::TAG => {
-            let value = decode_arg(r, byte)?;
-            if value != 42 {
-                return Err(anyhow!("Non-42 tags are not supported"));
-            }
-            if CANONICAL && byte != 0xd8 {
-                return Err(anyhow!("Non-minimal header argument"));
-            }
-
-            let content_byte = peek_one(r)?;
-            if dec::if_major(content_byte) != major::BYTES {
-                return Err(anyhow!("Invalid CID"));
-            }
-            let cid = decode_seg::<_, CANONICAL>(r, content_byte)?;
-
-            // we expect CIDs to have a leading zero byte
-            if cid.len() <= 1 || cid[0] != 0 {
-                return Err(anyhow!("Invalid CID"));
-            }
-
-            let cid_without_prefix = &cid[1..];
-            if !is_canonical_cid(cid_without_prefix) {
-                return Err(anyhow!(match parse_cid_prefix(cid_without_prefix) {
-                    None => "Invalid CID",
-                    Some((end, _)) if end < cid_without_prefix.len() =>
-                        "Invalid CID: bytes after the CID",
-                    Some(_) => "Invalid CID: varint over 64 bits",
-                }));
-            }
-
-            Cid::from_valid(py, cid_without_prefix)?.into_any().unbind()
-        }
+        major::STRING => cached_value(py, decode_seg::<_, CANONICAL>(r, byte)?)?.into(),
+        major::TAG => decode_link::<_, CANONICAL>(py, r, byte)?,
         major::SIMPLE => match byte {
             // FIXME(MarshalX): should be more clear for bool?
             marker::FALSE => {
@@ -180,35 +248,8 @@ where
                 r.advance(1);
                 py.None()
             }
-            marker::F32 => {
-                let bits = decode_arg(r, byte)? as u32;
-                let value = f32::from_bits(bits);
-                if !value.is_finite() {
-                    return Err(anyhow!(
-                        "Number out of range for f32 (NaNs are forbidden)".to_string()
-                    ));
-                }
-                if bits == (-0.0f32).to_bits() {
-                    return Err(anyhow!("Negative zero is forbidden for f32".to_string()));
-                }
-                if CANONICAL {
-                    return Err(anyhow!("Floats must be 64-bit"));
-                }
-                value.into_pyobject(py)?.into()
-            }
-            marker::F64 => {
-                let bits = decode_arg(r, byte)?;
-                let value = f64::from_bits(bits);
-                if !value.is_finite() {
-                    return Err(anyhow!(
-                        "Number out of range for f64 (NaNs are forbidden)".to_string()
-                    ));
-                }
-                if bits == (-0.0f64).to_bits() {
-                    return Err(anyhow!("Negative zero is forbidden for f64".to_string()));
-                }
-                value.into_pyobject(py)?.into()
-            }
+            marker::F32 => decode_f32::<_, CANONICAL>(py, r)?,
+            marker::F64 => decode_f64(py, r)?,
             _ => return Err(anyhow!("Unsupported major type".to_string())),
         },
         _ => return decode_container::<_, CANONICAL>(py, r, byte, depth, max_depth),
@@ -289,24 +330,18 @@ where
                     return Err(anyhow!("Map keys must be strings"));
                 }
                 let key = decode_seg::<_, CANONICAL>(r, key_byte)?;
-
-                if let Some(prev_key) = prev_key {
-                    // it cares about duplicated keys too thanks to Ordering::Equal
-                    if map_key_cmp(prev_key, key) != std::cmp::Ordering::Less {
-                        return Err(anyhow!("Map keys must be sorted and unique"));
-                    }
+                if prev_key.is_some_and(|prev_key| !SortKey::is_less(prev_key, key)) {
+                    return Err(anyhow!("Map keys must be sorted and unique"));
                 }
-
                 prev_key = Some(key);
 
-                let key_py: Bound<'_, PyAny> =
-                    unsafe { Bound::from_owned_ptr(py, intern(py, key)?) };
+                let key_py = cached_key(py, key)?;
 
                 let value_byte = peek_one(r)?;
                 let value_py =
                     decode_value::<_, CANONICAL>(py, r, value_byte, depth + 1, max_depth)?;
 
-                unsafe { set_item(py, &dict, key_py.as_borrowed(), value_py)? };
+                unsafe { set_item(py, &dict, key_py.as_any().as_borrowed(), value_py)? };
             }
 
             dict.into_pyobject(py)?.into()
