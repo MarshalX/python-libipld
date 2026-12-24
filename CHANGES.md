@@ -1,5 +1,37 @@
 # Change Log
 
+## Version 4.2.0
+
+**24.12.2026**
+
+**⚡ Up to 2.9x faster DAG-CBOR encode, up to 2.3x faster decode**
+
+| Benchmark      |    Encode |    Decode |
+|----------------|----------:|----------:|
+| `torture_cids` | **2.94x** | **2.27x** |
+| CAR            | **1.59x** | **1.28x** |
+| `github`       | **1.52x** | **1.25x** |
+| `twitter`      | **1.47x** | **1.30x** |
+| `citm_catalog` | **1.47x** | **1.18x** |
+| `canada`       | **1.22x** |     1.00x |
+
+Speedup over v4.1.0 on CPython 3.14, M1, without PGO.
+
+**🔤 Grapheme counting**
+
+```python
+libipld.count_graphemes('👨‍👩‍👧‍👧')  # 1
+libipld.UNICODE_VERSION  # '17.0.0'
+```
+
+* Add `count_graphemes`, the length limited by `maxGraphemes` and `minGraphemes` in AT Protocol lexicons by [@MarshalX](https://github.com/MarshalX) in [#140](https://github.com/MarshalX/python-libipld/pull/140)
+* Add `UNICODE_VERSION`, the Unicode version that `count_graphemes` follows by [@MarshalX](https://github.com/MarshalX) in [#140](https://github.com/MarshalX/python-libipld/pull/140)
+* Shrink `CID` objects from 120 to 64 bytes and allocate them directly by [@MarshalX](https://github.com/MarshalX) in [#139](https://github.com/MarshalX/python-libipld/pull/139)
+* Optimize DAG-CBOR encode/decode of links with a fast path for 36-byte CIDs by [@MarshalX](https://github.com/MarshalX) in [#139](https://github.com/MarshalX/python-libipld/pull/139)
+* Optimize DAG-CBOR decode by caching repeated short string values, not only map keys by [@MarshalX](https://github.com/MarshalX) in [#139](https://github.com/MarshalX/python-libipld/pull/139)
+* Optimize DAG-CBOR encode by reading ASCII strings directly (CPython 3.12+ with the GIL) by [@MarshalX](https://github.com/MarshalX) in [#139](https://github.com/MarshalX/python-libipld/pull/139)
+* Optimize encode of outputs over 1 MB and of CAR blocks by writing them in place by [@MarshalX](https://github.com/MarshalX) in [#139](https://github.com/MarshalX/python-libipld/pull/139)
+
 ## Version 4.1.0
 
 **05.12.2026**

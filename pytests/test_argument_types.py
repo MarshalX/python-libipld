@@ -10,6 +10,7 @@ import pytest
         (libipld.decode_dag_cbor_multi, (123,)),
         (libipld.decode_multibase, (b'bytes',)),
         (libipld.encode_multibase, (1, b'data')),
+        (libipld.count_graphemes, (b'bytes',)),
     ],
 )
 def test_wrong_argument_type_raises_type_error(func, args) -> None:
