@@ -1,5 +1,19 @@
 # Change Log
 
+## Version 4.2.0
+
+**23.12.2026**
+
+**🔤 Grapheme counting**
+
+* Add `count_graphemes`, the length limited by `maxGraphemes` and `minGraphemes` in AT Protocol lexicons by [@MarshalX](https://github.com/MarshalX)
+* Add `UNICODE_VERSION`, the Unicode version that `count_graphemes` follows by [@MarshalX](https://github.com/MarshalX)
+
+```python
+libipld.count_graphemes('👨‍👩‍👧‍👧')  # 1
+libipld.UNICODE_VERSION  # '17.0.0'
+```
+
 ## Version 4.1.0
 
 **05.12.2026**

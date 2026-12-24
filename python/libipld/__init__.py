@@ -1,6 +1,8 @@
 from ._libipld import (
     CID,
+    UNICODE_VERSION,
     Multihash,
+    count_graphemes,
     decode_car,
     decode_cid,
     decode_dag_cbor,
@@ -14,7 +16,9 @@ from ._libipld import (
 
 __all__ = [
     'CID',
+    'UNICODE_VERSION',
     'Multihash',
+    'count_graphemes',
     'decode_car',
     'decode_cid',
     'decode_dag_cbor',

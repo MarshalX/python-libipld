@@ -205,3 +205,21 @@ def encode_multibase(code: str, data: str | bytes) -> str:
     Raises:
         ValueError: If the base code is unknown or the data is of an unsupported type.
     """
+
+UNICODE_VERSION: str
+"""The Unicode version count_graphemes follows (e.g. '17.0.0'). A release may change it, and with it some counts."""
+
+def count_graphemes(text: str) -> int:
+    """Count the extended grapheme clusters (user-perceived characters) of a string.
+
+    This is the length that maxGraphemes and minGraphemes limit in AT Protocol lexicons.
+
+    Args:
+        text: Any string without lone surrogates
+
+    Returns:
+        The number of grapheme clusters, 0 for an empty string
+
+    Raises:
+        UnicodeEncodeError: If the string contains a lone surrogate. It is a ValueError.
+    """

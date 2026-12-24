@@ -29,6 +29,10 @@ print(libipld.decode_multibase('ueWVzIG1hbmkgIQ'))
 # Output: ('u', b'yes mani !')
 print(libipld.encode_multibase('u', b'yes mani !'))
 # Output: ueWVzIG1hbmkgIQ
+
+# graphemes
+print(libipld.count_graphemes('नमस्ते 👨‍👩‍👧‍👧'))
+# Output: 5
 ```
 
 ### Features
@@ -46,6 +50,10 @@ print(libipld.encode_multibase('u', b'yes mani !'))
 #### 🌐 Multibase Operations
 - **`decode_multibase(data: str) -> tuple[str, bytes]`** - Decode multibase-encoded strings, returning the base identifier and decoded data
 - **`encode_multibase(code: str, data: str | bytes) -> str`** - Encode data using specified multibase encoding (e.g. `'u'` for base64url)
+
+#### 🔤 Text Operations
+- **`count_graphemes(text: str) -> int`** - Count extended grapheme clusters (user-perceived characters), the unit of `maxGraphemes` and `minGraphemes` in AT Protocol lexicons
+- **`UNICODE_VERSION: str`** - The Unicode version `count_graphemes` follows; a release may change it, and with it some counts
 
 #### 🚗 CAR (Content Addressable Archives) Operations
 - **`decode_car(data: bytes, *, verify: bool = False) -> tuple[dict[str, Any], dict[CID, dict[str, Any]]]`** - Decode CAR files into header metadata and a mapping of block CIDs to block data; `verify=True` also checks that every block hashes to its CID
