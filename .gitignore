@@ -37,3 +37,6 @@ __pycache__
 
 # Build artifacts
 *.so
+
+# Built distributions
+dist/
